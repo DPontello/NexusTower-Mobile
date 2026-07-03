@@ -1,0 +1,14 @@
+# Dependências / builds futuros (Capacitor — Fase 4)
+node_modules/
+dist/
+www/
+android/
+ios/
+
+# Configuração pessoal do Claude Code (não partilhar)
+.claude/settings.local.json
+
+# Sistema operativo / IDE
+Thumbs.db
+.DS_Store
+.vscode/
