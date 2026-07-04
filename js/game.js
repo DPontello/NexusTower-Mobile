@@ -32,6 +32,38 @@
     MAX_LEVEL: 7,
     SPAWN_LEVEL2_CHANCE: 0.2, // 20% das novas torres nascem nível 2
 
+    // Trilha de invasão (waypoints em px virtuais) — começa fora do ecrã à
+    // direita e termina na porta da base. Partilhada pela lógica E pelo desenho.
+    PATH: Object.freeze([
+      Object.freeze([580, 190]),
+      Object.freeze([90, 190]),
+      Object.freeze([90, 300]),
+      Object.freeze([434, 300]),
+    ]),
+
+    // Tipos de inimigos (hpMult multiplica a vida base da onda)
+    ENEMY_TYPES: Object.freeze({
+      normal: Object.freeze({ radius: 17, speed: 55, hpMult: 1, dmg: 1, score: 6, color: '#b56b6b' }),
+      fast: Object.freeze({ radius: 13, speed: 96, hpMult: 0.55, dmg: 1, score: 8, color: '#6ba3ab' }),
+      tank: Object.freeze({ radius: 24, speed: 32, hpMult: 6, dmg: 2, score: 30, color: '#8f5361' }),
+    }),
+
+    // Sistema de ondas — dificuldade cresce geometricamente
+    WAVE: Object.freeze({
+      FIRST_DELAY: 2.5, // segundos até à onda 1
+      INTERMISSION: 4, // pausa entre ondas
+      BASE_COUNT: 5, // inimigos na onda 1
+      COUNT_GROWTH: 2, // inimigos extra por onda
+      MAX_COUNT: 26,
+      SPAWN_GAP: 0.9, // segundos entre inimigos da mesma onda
+      HP_BASE: 16, // vida do inimigo "normal" na onda 1
+      HP_GROWTH: 1.25, // multiplicador de vida por onda
+      FAST_FROM_WAVE: 3, // inimigos rápidos a partir desta onda
+      FAST_CHANCE: 0.25,
+      TANK_EVERY: 5, // ondas múltiplas de 5 terminam com um tanque
+      CLEAR_BONUS: 15, // pontos × nº da onda ao concluir
+    }),
+
     // Paleta "Casual Premium": vibrante mas desaturada (CLAUDE.md §4)
     LEVEL_COLORS: Object.freeze([
       '#7d97b8', // 1 · azul aço
@@ -126,6 +158,36 @@
     return { col, row };
   }
 
+  /**
+   * Geometria da trilha de invasão: comprimentos pré-calculados uma única vez
+   * para "pathfinding" simples — os inimigos seguem a polilinha por distância.
+   */
+  const Path = (() => {
+    const pts = CONFIG.PATH;
+    const segs = [];
+    let total = 0;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const dx = pts[i + 1][0] - pts[i][0];
+      const dy = pts[i + 1][1] - pts[i][1];
+      const len = Math.hypot(dx, dy);
+      segs.push({ x: pts[i][0], y: pts[i][1], ux: dx / len, uy: dy / len, len });
+      total += len;
+    }
+    return Object.freeze({
+      length: total,
+      /** Ponto e direção unitária à distância `dist` do início da trilha. */
+      at(dist) {
+        let d = clamp(dist, 0, total);
+        for (const s of segs) {
+          if (d <= s.len) return { x: s.x + s.ux * d, y: s.y + s.uy * d, ux: s.ux, uy: s.uy };
+          d -= s.len;
+        }
+        const s = segs[segs.length - 1];
+        return { x: s.x + s.ux * s.len, y: s.y + s.uy * s.len, ux: s.ux, uy: s.uy };
+      },
+    });
+  })();
+
   /* =============================================================
      3. MODEL — estado do jogo em closure privada
         (inacessível a partir da consola do navegador)
@@ -133,7 +195,9 @@
   const GameState = (() => {
     let score = 0;
     let nextId = 1;
+    let wave = 0; // última onda iniciada (0 = ainda antes da primeira)
     const towers = []; // { id, level, col, row, rx, ry, popT, shakeT, bobPhase }
+    const enemies = []; // { id, type, hp, maxHp, speed, radius, dmg, score, dist, x, y, ux, uy, hitT, walkPhase, dead }
 
     return Object.freeze({
       get score() {
@@ -185,6 +249,50 @@
         }
         return cells;
       },
+
+      /* ---- Ondas ---- */
+      get wave() {
+        return wave;
+      },
+
+      setWave(n) {
+        wave = n;
+      },
+
+      /* ---- Inimigos ---- */
+      getEnemies() {
+        return enemies;
+      },
+
+      addEnemy(type, stats) {
+        const start = Path.at(0);
+        const enemy = {
+          id: nextId++,
+          type,
+          hp: stats.hp,
+          maxHp: stats.hp,
+          speed: stats.speed,
+          radius: stats.radius,
+          dmg: stats.dmg, // dano à base se escapar
+          score: stats.score, // pontos ao ser abatido
+          dist: 0, // distância já percorrida ao longo da trilha
+          x: start.x,
+          y: start.y,
+          ux: start.ux, // direção de marcha (para os olhos e projéteis)
+          uy: start.uy,
+          hitT: 0, // flash ao levar dano
+          walkPhase: Math.random() * Math.PI * 2, // passinho dessincronizado
+          dead: false, // projéteis em voo ignoram alvos já removidos
+        };
+        enemies.push(enemy);
+        return enemy;
+      },
+
+      removeEnemy(enemy) {
+        enemy.dead = true;
+        const i = enemies.indexOf(enemy);
+        if (i !== -1) enemies.splice(i, 1);
+      },
     });
   })();
 
@@ -211,6 +319,89 @@
     // drag = { tower, dx, dy, hover } · dx/dy preservam o ponto de "agarre"
     let drag = null;
     let buttonPressT = 0;
+
+    /* ---- Estado das ondas ---- */
+    let waveState = 'intermission'; // 'intermission' | 'active'
+    let waveTimer = CONFIG.WAVE.FIRST_DELAY;
+    let spawnQueue = []; // tipos de inimigo ainda por lançar na onda atual
+    let spawnTimer = 0;
+
+    /** Composição da onda `n`: mais inimigos, mais vida, tipos novos. */
+    function buildWave(n) {
+      const W = CONFIG.WAVE;
+      const count = Math.min(W.BASE_COUNT + W.COUNT_GROWTH * (n - 1), W.MAX_COUNT);
+      const queue = [];
+      for (let i = 0; i < count; i++) {
+        const fast = n >= W.FAST_FROM_WAVE && Math.random() < W.FAST_CHANCE;
+        queue.push(fast ? 'fast' : 'normal');
+      }
+      if (n % W.TANK_EVERY === 0) queue.push('tank'); // mini-chefe no fim
+      return queue;
+    }
+
+    function spawnEnemy(type) {
+      const W = CONFIG.WAVE;
+      const base = CONFIG.ENEMY_TYPES[type];
+      const waveHp = W.HP_BASE * Math.pow(W.HP_GROWTH, GameState.wave - 1);
+      const enemy = GameState.addEnemy(type, {
+        hp: Math.max(1, Math.round(waveHp * base.hpMult)),
+        speed: base.speed,
+        radius: base.radius,
+        dmg: base.dmg,
+        score: base.score + GameState.wave, // inimigos tardios valem mais
+      });
+      EventBus.emit('enemy:spawned', enemy);
+    }
+
+    function updateWave(dt) {
+      const W = CONFIG.WAVE;
+      if (waveState === 'intermission') {
+        waveTimer -= dt;
+        if (waveTimer <= 0) {
+          GameState.setWave(GameState.wave + 1);
+          spawnQueue = buildWave(GameState.wave);
+          spawnTimer = 0;
+          waveState = 'active';
+          EventBus.emit('wave:started', GameState.wave);
+        }
+        return;
+      }
+      // Onda ativa: lança a fila aos poucos…
+      if (spawnQueue.length > 0) {
+        spawnTimer -= dt;
+        if (spawnTimer <= 0) {
+          spawnEnemy(spawnQueue.shift());
+          spawnTimer = W.SPAWN_GAP;
+        }
+      } else if (GameState.getEnemies().length === 0) {
+        // …e conclui quando o tabuleiro fica limpo
+        const bonus = GameState.wave * W.CLEAR_BONUS;
+        GameState.addScore(bonus);
+        EventBus.emit('wave:cleared', { wave: GameState.wave, bonus });
+        waveState = 'intermission';
+        waveTimer = W.INTERMISSION;
+      }
+    }
+
+    function updateEnemies(dt) {
+      const enemies = GameState.getEnemies();
+      for (let i = enemies.length - 1; i >= 0; i--) {
+        const e = enemies[i];
+        e.dist += e.speed * dt;
+        if (e.dist >= Path.length) {
+          // Chegou à porta da base (o dano à base entra no próximo bloco)
+          GameState.removeEnemy(e);
+          EventBus.emit('enemy:leaked', e);
+          continue;
+        }
+        const p = Path.at(e.dist);
+        e.x = p.x;
+        e.y = p.y;
+        e.ux = p.ux;
+        e.uy = p.uy;
+        if (e.hitT > 0) e.hitT = Math.max(0, e.hitT - dt * 6);
+      }
+    }
 
     function spawnTower() {
       const cells = GameState.emptyCells();
@@ -291,6 +482,9 @@
 
       /* ---- Simulação (timestep fixo) ---- */
       update(dt) {
+        updateWave(dt);
+        updateEnemies(dt);
+
         const towers = GameState.getTowers();
         for (const t of towers) {
           // Interpola a posição de render até ao centro da célula (exceto se arrastada)
@@ -312,6 +506,9 @@
       },
       getButtonPressT() {
         return buttonPressT;
+      },
+      getWaveInfo() {
+        return { state: waveState, timer: waveTimer, remaining: spawnQueue.length };
       },
     });
   })();
@@ -378,6 +575,7 @@
     let elapsed = 0;
     let scorePunchT = 0; // "pulso" no HUD quando a pontuação muda
     let toast = null; // { msg, life }
+    let banner = null; // anúncio central de onda: { text, sub, life, max, color }
     const particles = [];
     const floaters = []; // textos flutuantes ("+30")
     const rings = []; // anéis de choque nas fusões
@@ -427,6 +625,14 @@
       toast = { msg, life: 1.6 };
     });
 
+    EventBus.on('wave:started', (n) => {
+      banner = { text: `ONDA ${n}`, sub: null, life: 1.7, max: 1.7, color: '#e7ecf5' };
+    });
+
+    EventBus.on('wave:cleared', ({ wave, bonus }) => {
+      banner = { text: `ONDA ${wave} CONCLUÍDA!`, sub: `+${bonus} pontos`, life: 1.9, max: 1.9, color: '#e0c168' };
+    });
+
     EventBus.on('score:changed', () => {
       scorePunchT = 1;
     });
@@ -459,6 +665,10 @@
         toast.life -= dt;
         if (toast.life <= 0) toast = null;
       }
+      if (banner) {
+        banner.life -= dt;
+        if (banner.life <= 0) banner = null;
+      }
       if (scorePunchT > 0) scorePunchT = Math.max(0, scorePunchT - dt * 4);
     }
 
@@ -488,14 +698,9 @@
       ctx.globalAlpha = 1;
     }
 
-    /** Trilha de invasão (topo) — os inimigos chegam na Fase 2. */
+    /** Trilha de invasão (topo) — o leito da estrada segue CONFIG.PATH. */
     function drawPath() {
-      const road = [
-        [580, 190],
-        [90, 190],
-        [90, 300],
-        [400, 300],
-      ];
+      const road = CONFIG.PATH;
 
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
@@ -551,24 +756,118 @@
       ctx.lineTo(bx + 20, by - 38);
       ctx.closePath();
       ctx.fill();
+    }
 
-      // Legenda discreta da fase seguinte
-      ctx.globalAlpha = 0.3;
+    /** Contagem para a próxima onda, no espaço entre a trilha e o arsenal. */
+    function drawWaveStatus() {
+      if (banner) return; // não competir com o anúncio central
+      const info = GameController.getWaveInfo();
+      if (info.state !== 'intermission') return;
+      const secs = Math.ceil(info.timer);
+      ctx.globalAlpha = 0.55;
       ctx.fillStyle = '#8a93a8';
-      ctx.font = '600 13px "Segoe UI", system-ui, sans-serif';
+      ctx.font = '600 15px "Segoe UI", system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('TRILHA DE INVASÃO · INIMIGOS NA FASE 2', 270, 152);
+      ctx.fillText(`ONDA ${GameState.wave + 1} EM ${secs}s`, 270, 425);
       ctx.globalAlpha = 1;
     }
 
-    function drawMiddleBand() {
-      ctx.globalAlpha = 0.22;
-      ctx.fillStyle = '#8a93a8';
-      ctx.font = '600 14px "Segoe UI", system-ui, sans-serif';
+    /** Inimigo: corpo elíptico com "passinho", olhos na direção de marcha. */
+    function drawEnemy(e) {
+      const spec = CONFIG.ENEMY_TYPES[e.type];
+      const walk = Math.sin(elapsed * 9 + e.walkPhase);
+      const r = e.radius;
+      const x = e.x;
+      const y = e.y + walk * 1.4;
+
+      // Sombra no chão
+      ctx.fillStyle = 'rgba(0,0,0,0.25)';
+      ctx.beginPath();
+      ctx.ellipse(x, e.y + r * 0.9, r * 0.8, r * 0.28, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Corpo (squash & stretch subtil ao andar)
+      const g = ctx.createLinearGradient(x, y - r, x, y + r);
+      g.addColorStop(0, shade(spec.color, 26));
+      g.addColorStop(1, shade(spec.color, -22));
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.ellipse(x, y, r * (1 + walk * 0.05), r * (1 - walk * 0.05), 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = shade(spec.color, -40);
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Olhos virados para a direção de marcha (px/py = perpendicular)
+      const cx = x + e.ux * r * 0.42;
+      const cy = y + e.uy * r * 0.42 - r * 0.1;
+      const gap = r * 0.3;
+      const px = -e.uy;
+      const py = e.ux;
+      for (const side of [1, -1]) {
+        ctx.fillStyle = '#f5f7fb';
+        ctx.beginPath();
+        ctx.arc(cx + px * gap * side, cy + py * gap * side, r * 0.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#22273a';
+        ctx.beginPath();
+        ctx.arc(cx + px * gap * side + e.ux * 2, cy + py * gap * side + e.uy * 2, r * 0.09, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Flash branco ao levar dano
+      if (e.hitT > 0) {
+        ctx.globalAlpha = e.hitT * 0.55;
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.ellipse(x, y, r, r, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+
+      // Barra de vida (aparece após o primeiro dano)
+      if (e.hp < e.maxHp) {
+        const bw = r * 2.2;
+        const frac = clamp(e.hp / e.maxHp, 0, 1);
+        rr(x - bw / 2, y - r - 12, bw, 5, 2.5);
+        ctx.fillStyle = 'rgba(10,12,20,0.55)';
+        ctx.fill();
+        if (frac > 0) {
+          rr(x - bw / 2, y - r - 12, bw * frac, 5, 2.5);
+          ctx.fillStyle = frac > 0.5 ? '#7fae9b' : frac > 0.25 ? '#c9a86a' : '#c97f8e';
+          ctx.fill();
+        }
+      }
+    }
+
+    function drawEnemies() {
+      for (const e of GameState.getEnemies()) drawEnemy(e);
+    }
+
+    /** Anúncio central de onda ("ONDA 3", "ONDA 2 CONCLUÍDA! +30"). */
+    function drawBanner() {
+      if (!banner) return;
+      const t = 1 - banner.life / banner.max; // 0 → 1 ao longo da vida
+      const alpha = clamp(Math.min(banner.life * 2.4, t * 8 + 0.1, 1), 0, 1);
+      const scale = 1 + 0.12 * (1 - Math.min(1, t * 5)); // "pop" de entrada
+      ctx.save();
+      ctx.translate(270, 400);
+      ctx.scale(scale, scale);
+      ctx.globalAlpha = alpha;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('— Onda 1 · sistema de combate na Fase 2 —', 270, 425);
+      ctx.font = '800 42px "Segoe UI", system-ui, sans-serif';
+      ctx.fillStyle = 'rgba(0,0,0,0.4)';
+      ctx.fillText(banner.text, 0, 3);
+      ctx.fillStyle = banner.color;
+      ctx.fillText(banner.text, 0, 0);
+      if (banner.sub) {
+        ctx.font = '700 20px "Segoe UI", system-ui, sans-serif';
+        ctx.fillStyle = '#e7ecf5';
+        ctx.fillText(banner.sub, 0, 38);
+      }
+      ctx.restore();
       ctx.globalAlpha = 1;
     }
 
@@ -757,6 +1056,21 @@
       ctx.fillStyle = '#ffffff';
       ctx.font = '800 24px "Segoe UI", system-ui, sans-serif';
       ctx.fillText(`${GameState.getTowers().length}/${capacity}`, CONFIG.VIRTUAL_W - 156, 96);
+
+      // ---- Pílula da onda (centro) ----
+      rr(215, 60, 110, 54, 27);
+      ctx.fillStyle = 'rgba(13,16,26,0.72)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#8a93a8';
+      ctx.font = '700 11px "Segoe UI", system-ui, sans-serif';
+      ctx.fillText('ONDA', 270, 76);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '800 24px "Segoe UI", system-ui, sans-serif';
+      ctx.fillText(String(Math.max(1, GameState.wave)), 270, 96);
     }
 
     function drawButton() {
@@ -822,12 +1136,14 @@
 
       drawBackground();
       drawPath();
-      drawMiddleBand();
+      drawEnemies();
+      drawWaveStatus();
       drawGrid();
       drawTowers();
       drawEffects();
       drawHUD();
       drawButton();
+      drawBanner();
       drawToast();
     }
 
