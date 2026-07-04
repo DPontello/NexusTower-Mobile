@@ -1,8 +1,10 @@
 /* =====================================================================
-   MergeGuardians-JS — Fase 1
+   MergeGuardians-JS — Fase 2
    ---------------------------------------------------------------------
-   Estrutura base: Game Loop (requestAnimationFrame + timestep fixo),
-   Canvas 9:16, Grid de Fusão e Drag & Drop.
+   Fase 1: Game Loop (requestAnimationFrame + timestep fixo), Canvas 9:16,
+           Grid de Fusão e Drag & Drop.
+   Fase 2: Inimigos (pathfinding por waypoints), Sistema de Ondas e
+           Combate (torres disparam, vida da base, derrota e reinício).
 
    Arquitetura (ver CLAUDE.md §3):
      · MVC simples + Event-Driven, TUDO dentro de um único IIFE.
@@ -71,6 +73,8 @@
       FIRE_RATE: 1.1, // disparos por segundo (igual em todos os níveis)
       PROJECTILE_SPEED: 560, // px virtuais/s
     }),
+
+    BASE_HP: 10, // vida da base — inimigos que escapam causam o seu `dmg`
 
     // Paleta "Casual Premium": vibrante mas desaturada (CLAUDE.md §4)
     LEVEL_COLORS: Object.freeze([
@@ -204,6 +208,7 @@
     let score = 0;
     let nextId = 1;
     let wave = 0; // última onda iniciada (0 = ainda antes da primeira)
+    let baseHp = CONFIG.BASE_HP;
     const towers = []; // { id, level, col, row, rx, ry, popT, shakeT, bobPhase, ct, fireT }
     const enemies = []; // { id, type, hp, maxHp, speed, radius, dmg, score, dist, x, y, ux, uy, hitT, walkPhase, dead }
     const projectiles = []; // { id, x, y, target, speed, damage, color }
@@ -305,6 +310,29 @@
         if (i !== -1) enemies.splice(i, 1);
       },
 
+      /* ---- Base ---- */
+      get baseHp() {
+        return baseHp;
+      },
+
+      damageBase(dmg) {
+        if (!Number.isFinite(dmg) || dmg <= 0 || baseHp <= 0) return; // rejeita valores inválidos
+        baseHp = Math.max(0, baseHp - Math.floor(dmg));
+        EventBus.emit('base:damaged', baseHp);
+      },
+
+      /** Reinício completo — limpa coleções e repõe os valores de arranque. */
+      reset() {
+        score = 0;
+        wave = 0;
+        baseHp = CONFIG.BASE_HP;
+        towers.length = 0;
+        for (const e of enemies) e.dead = true; // invalida alvos de projéteis
+        enemies.length = 0;
+        projectiles.length = 0;
+        EventBus.emit('score:changed', score);
+      },
+
       /* ---- Projéteis ---- */
       getProjectiles() {
         return projectiles;
@@ -346,6 +374,10 @@
     // drag = { tower, dx, dy, hover } · dx/dy preservam o ponto de "agarre"
     let drag = null;
     let buttonPressT = 0;
+
+    /* ---- Modo de jogo ---- */
+    let mode = 'playing'; // 'playing' | 'gameover'
+    let gameOverT = 0; // segundos desde a derrota (evita reinício acidental)
 
     /* ---- Estado das ondas ---- */
     let waveState = 'intermission'; // 'intermission' | 'active'
@@ -416,9 +448,14 @@
         const e = enemies[i];
         e.dist += e.speed * dt;
         if (e.dist >= Path.length) {
-          // Chegou à porta da base (o dano à base entra no próximo bloco)
+          // Chegou à porta da base: causa dano e sai de jogo
           GameState.removeEnemy(e);
+          GameState.damageBase(e.dmg);
           EventBus.emit('enemy:leaked', e);
+          if (GameState.baseHp <= 0) {
+            gameOver();
+            return;
+          }
           continue;
         }
         const p = Path.at(e.dist);
@@ -428,6 +465,36 @@
         e.uy = p.uy;
         if (e.hitT > 0) e.hitT = Math.max(0, e.hitT - dt * 6);
       }
+    }
+
+    /* ---- Derrota e novo jogo ---- */
+
+    function gameOver() {
+      mode = 'gameover';
+      gameOverT = 0;
+      drag = null;
+      // Gancho da Fase 3 (CLAUDE.md §5): aqui entrará a oferta de reviver a
+      // base via anúncio premiado — Monetization.requestRewardedAd('revive').
+      EventBus.emit('game:over', { score: GameState.score, wave: GameState.wave });
+    }
+
+    /** Prepara um jogo novo — o arranque e o reinício usam o mesmo caminho. */
+    function newGame() {
+      GameState.reset();
+      waveState = 'intermission';
+      waveTimer = CONFIG.WAVE.FIRST_DELAY;
+      spawnQueue = [];
+      spawnTimer = 0;
+      mode = 'playing';
+      gameOverT = 0;
+      drag = null;
+      // Tabuleiro inicial com fusões possíveis logo à partida
+      GameState.addTower(1, 0, 2);
+      GameState.addTower(1, 1, 2);
+      GameState.addTower(2, 3, 2);
+      GameState.addTower(2, 3, 1);
+      GameState.addTower(1, 1, 0);
+      EventBus.emit('game:new');
     }
 
     /* ---- Combate ---- */
@@ -548,6 +615,10 @@
     return Object.freeze({
       /* ---- API chamada pelo InputController (coords virtuais) ---- */
       pointerDown(pos) {
+        if (mode === 'gameover') {
+          if (gameOverT > 0.8) newGame(); // pequena espera evita toque acidental
+          return;
+        }
         if (pointInRect(pos, BUTTON)) {
           buttonPressT = 1;
           spawnTower();
@@ -578,11 +649,16 @@
 
       /* ---- Simulação (timestep fixo) ---- */
       update(dt) {
-        updateWave(dt);
-        updateEnemies(dt);
-        updateTowersCombat(dt);
-        updateProjectiles(dt);
+        if (mode === 'playing') {
+          updateWave(dt);
+          updateEnemies(dt);
+          updateTowersCombat(dt);
+          updateProjectiles(dt);
+        } else {
+          gameOverT += dt;
+        }
 
+        // As animações das torres continuam em ambos os modos
         const towers = GameState.getTowers();
         for (const t of towers) {
           // Interpola a posição de render até ao centro da célula (exceto se arrastada)
@@ -608,6 +684,12 @@
       getWaveInfo() {
         return { state: waveState, timer: waveTimer, remaining: spawnQueue.length };
       },
+      getMode() {
+        return { mode, t: gameOverT };
+      },
+
+      /* ---- Ciclo de vida (usado pelo bootstrap) ---- */
+      newGame,
     });
   })();
 
@@ -674,6 +756,8 @@
     let scorePunchT = 0; // "pulso" no HUD quando a pontuação muda
     let toast = null; // { msg, life }
     let banner = null; // anúncio central de onda: { text, sub, life, max, color }
+    let shakeT = 0; // abanão do ecrã quando a base é atingida
+    let vignetteT = 0; // clarão vermelho nas margens ao levar dano
     const particles = [];
     const floaters = []; // textos flutuantes ("+30")
     const rings = []; // anéis de choque nas fusões
@@ -741,6 +825,27 @@
       banner = { text: `ONDA ${wave} CONCLUÍDA!`, sub: `+${bonus} pontos`, life: 1.9, max: 1.9, color: '#e0c168' };
     });
 
+    EventBus.on('base:damaged', () => {
+      shakeT = 1;
+      vignetteT = 1;
+    });
+
+    EventBus.on('enemy:leaked', (e) => {
+      floaters.push({ x: 448, y: 250, text: `-${e.dmg}`, life: 0.9, color: '#c97f8e', size: 22 });
+    });
+
+    EventBus.on('game:new', () => {
+      // Reinício: descarta efeitos transitórios da partida anterior
+      particles.length = 0;
+      floaters.length = 0;
+      rings.length = 0;
+      toast = null;
+      banner = null;
+      scorePunchT = 0;
+      shakeT = 0;
+      vignetteT = 0;
+    });
+
     EventBus.on('score:changed', () => {
       scorePunchT = 1;
     });
@@ -778,6 +883,8 @@
         if (banner.life <= 0) banner = null;
       }
       if (scorePunchT > 0) scorePunchT = Math.max(0, scorePunchT - dt * 4);
+      if (shakeT > 0) shakeT = Math.max(0, shakeT - dt * 3);
+      if (vignetteT > 0) vignetteT = Math.max(0, vignetteT - dt * 2);
     }
 
     /* ---------- Camadas de desenho ---------- */
@@ -864,6 +971,17 @@
       ctx.lineTo(bx + 20, by - 38);
       ctx.closePath();
       ctx.fill();
+
+      // Vida da base (barra sob o castelo)
+      const hpFrac = clamp(GameState.baseHp / CONFIG.BASE_HP, 0, 1);
+      rr(bx - 30, by + 34, 60, 7, 3.5);
+      ctx.fillStyle = 'rgba(10,12,20,0.6)';
+      ctx.fill();
+      if (hpFrac > 0) {
+        rr(bx - 30, by + 34, 60 * hpFrac, 7, 3.5);
+        ctx.fillStyle = hpFrac > 0.5 ? '#7fae9b' : hpFrac > 0.25 ? '#c9a86a' : '#c97f8e';
+        ctx.fill();
+      }
     }
 
     /** Contagem para a próxima onda, no espaço entre a trilha e o arsenal. */
@@ -1238,6 +1356,48 @@
       ctx.restore();
     }
 
+    /** Clarão vermelho nas margens quando a base leva dano. */
+    function drawVignette() {
+      if (vignetteT <= 0) return;
+      const g = ctx.createRadialGradient(270, 480, 220, 270, 480, 620);
+      g.addColorStop(0, 'rgba(180,70,80,0)');
+      g.addColorStop(1, `rgba(180,70,80,${0.38 * vignetteT})`);
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, CONFIG.VIRTUAL_W, CONFIG.VIRTUAL_H);
+    }
+
+    /** Overlay de derrota com pontuação final e reinício por toque. */
+    function drawGameOver() {
+      const info = GameController.getMode();
+      if (info.mode !== 'gameover') return;
+      const t = Math.min(1, info.t * 1.6); // fade-in
+
+      ctx.fillStyle = `rgba(8,10,18,${0.78 * t})`;
+      ctx.fillRect(0, 0, CONFIG.VIRTUAL_W, CONFIG.VIRTUAL_H);
+
+      ctx.globalAlpha = t;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = '800 44px "Segoe UI", system-ui, sans-serif';
+      ctx.fillStyle = '#c97f8e';
+      ctx.fillText('A BASE CAIU!', 270, 380);
+
+      ctx.font = '600 20px "Segoe UI", system-ui, sans-serif';
+      ctx.fillStyle = '#aebbd6';
+      ctx.fillText(`Alcançaste a onda ${GameState.wave}`, 270, 432);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '800 30px "Segoe UI", system-ui, sans-serif';
+      ctx.fillText(`${GameState.score} pontos`, 270, 472);
+
+      if (info.t > 0.8) {
+        ctx.globalAlpha = t * (0.75 + 0.25 * Math.sin(elapsed * 4));
+        ctx.font = '700 19px "Segoe UI", system-ui, sans-serif';
+        ctx.fillStyle = '#e7ecf5';
+        ctx.fillText('TOCA PARA RECOMEÇAR', 270, 560);
+      }
+      ctx.globalAlpha = 1;
+    }
+
     function drawToast() {
       if (!toast) return;
       const alpha = clamp(Math.min(toast.life * 3, (1.6 - toast.life) * 6 + 0.2, 1), 0, 1);
@@ -1270,6 +1430,11 @@
         0
       );
 
+      // Abanão do ecrã quando a base é atingida
+      if (shakeT > 0) {
+        ctx.translate(Math.sin(elapsed * 87) * 5 * shakeT, Math.cos(elapsed * 71) * 4 * shakeT);
+      }
+
       drawBackground();
       drawPath();
       drawEnemies();
@@ -1281,6 +1446,8 @@
       drawHUD();
       drawButton();
       drawBanner();
+      drawVignette();
+      drawGameOver();
       drawToast();
     }
 
@@ -1295,15 +1462,6 @@
     const dpr = Math.min(window.devicePixelRatio || 1, 3); // trava DPR p/ poupar GPU em mobile
     canvas.width = Math.max(1, Math.round(rect.width * dpr));
     canvas.height = Math.max(1, Math.round(rect.height * dpr));
-  }
-
-  function setupInitialBoard() {
-    // Tabuleiro inicial com fusões possíveis logo à partida
-    GameState.addTower(1, 0, 2);
-    GameState.addTower(1, 1, 2);
-    GameState.addTower(2, 3, 2);
-    GameState.addTower(2, 3, 1);
-    GameState.addTower(1, 1, 0);
   }
 
   /* Game Loop: rAF para desenhar, acumulador com timestep fixo para a
@@ -1347,11 +1505,11 @@
   });
 
   InputController.init();
-  setupInitialBoard();
+  GameController.newGame();
   requestAnimationFrame(frame);
 
   console.info(
-    '%cMergeGuardians-JS%c · protótipo Fase 1 — estado encapsulado em IIFE: não há variáveis globais para manipular. 😉',
+    '%cMergeGuardians-JS%c · protótipo Fase 2 — estado encapsulado em IIFE: não há variáveis globais para manipular. 😉',
     'color:#7c9cc4;font-weight:bold',
     'color:#8a93a8'
   );
