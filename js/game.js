@@ -64,6 +64,14 @@
       CLEAR_BONUS: 15, // pontos × nº da onda ao concluir
     }),
 
+    // Combate (estilo merge defense: todas as torres alcançam a trilha;
+    // fundir compensa — o dano por nível cresce mais do que 2× por fusão)
+    COMBAT: Object.freeze({
+      DAMAGE_BY_LEVEL: Object.freeze([6, 14, 32, 74, 170, 390, 900]),
+      FIRE_RATE: 1.1, // disparos por segundo (igual em todos os níveis)
+      PROJECTILE_SPEED: 560, // px virtuais/s
+    }),
+
     // Paleta "Casual Premium": vibrante mas desaturada (CLAUDE.md §4)
     LEVEL_COLORS: Object.freeze([
       '#7d97b8', // 1 · azul aço
@@ -196,8 +204,9 @@
     let score = 0;
     let nextId = 1;
     let wave = 0; // última onda iniciada (0 = ainda antes da primeira)
-    const towers = []; // { id, level, col, row, rx, ry, popT, shakeT, bobPhase }
+    const towers = []; // { id, level, col, row, rx, ry, popT, shakeT, bobPhase, ct, fireT }
     const enemies = []; // { id, type, hp, maxHp, speed, radius, dmg, score, dist, x, y, ux, uy, hitT, walkPhase, dead }
+    const projectiles = []; // { id, x, y, target, speed, damage, color }
 
     return Object.freeze({
       get score() {
@@ -230,6 +239,8 @@
           popT: 1, // animação de "pop" ao nascer / fundir
           shakeT: 0, // animação de "abanar" em ação inválida
           bobPhase: Math.random() * Math.PI * 2, // flutuação idle dessincronizada
+          ct: Math.random() * 0.5, // cooldown de disparo (dessincronizado à nascença)
+          fireT: 0, // animação de recuo/clarão ao disparar
         };
         towers.push(tower);
         return tower;
@@ -292,6 +303,22 @@
         enemy.dead = true;
         const i = enemies.indexOf(enemy);
         if (i !== -1) enemies.splice(i, 1);
+      },
+
+      /* ---- Projéteis ---- */
+      getProjectiles() {
+        return projectiles;
+      },
+
+      addProjectile(x, y, target, damage, color) {
+        const p = { id: nextId++, x, y, target, damage, color, speed: CONFIG.COMBAT.PROJECTILE_SPEED };
+        projectiles.push(p);
+        return p;
+      },
+
+      removeProjectile(p) {
+        const i = projectiles.indexOf(p);
+        if (i !== -1) projectiles.splice(i, 1);
       },
     });
   })();
@@ -403,6 +430,75 @@
       }
     }
 
+    /* ---- Combate ---- */
+
+    /** Alvo prioritário: o inimigo mais avançado na trilha ("first"). */
+    function firstEnemy() {
+      const enemies = GameState.getEnemies();
+      let best = null;
+      for (const e of enemies) if (!best || e.dist > best.dist) best = e;
+      return best;
+    }
+
+    function updateTowersCombat(dt) {
+      const C = CONFIG.COMBAT;
+      for (const t of GameState.getTowers()) {
+        if (t.fireT > 0) t.fireT = Math.max(0, t.fireT - dt * 6);
+        t.ct -= dt;
+        if (t.ct > 0) continue;
+        const target = firstEnemy();
+        if (!target) {
+          t.ct = 0; // pronta a disparar assim que houver alvo
+          continue;
+        }
+        t.ct = 1 / C.FIRE_RATE;
+        t.fireT = 1;
+        const damage = C.DAMAGE_BY_LEVEL[clamp(t.level, 1, CONFIG.MAX_LEVEL) - 1];
+        const color = CONFIG.LEVEL_COLORS[clamp(t.level, 1, CONFIG.MAX_LEVEL) - 1];
+        const muzzleY = t.ry - CONFIG.GRID.CELL * 0.3; // boca no topo da torre
+        const p = GameState.addProjectile(t.rx, muzzleY, target, damage, color);
+        EventBus.emit('tower:fired', { tower: t, projectile: p });
+      }
+    }
+
+    function hitEnemy(enemy, projectile) {
+      enemy.hp -= projectile.damage;
+      enemy.hitT = 1;
+      EventBus.emit('projectile:hit', { x: projectile.x, y: projectile.y, color: projectile.color });
+      if (enemy.hp <= 0) {
+        GameState.removeEnemy(enemy);
+        GameState.addScore(enemy.score);
+        EventBus.emit('enemy:died', enemy);
+      }
+    }
+
+    function updateProjectiles(dt) {
+      const projectiles = GameState.getProjectiles();
+      for (let i = projectiles.length - 1; i >= 0; i--) {
+        const p = projectiles[i];
+        if (p.target.dead) {
+          // O alvo caiu com o tiro em voo: segue o da frente, senão dissolve
+          const next = firstEnemy();
+          if (next) p.target = next;
+          else {
+            GameState.removeProjectile(p);
+            continue;
+          }
+        }
+        const dx = p.target.x - p.x;
+        const dy = p.target.y - p.y;
+        const d = Math.hypot(dx, dy);
+        const step = p.speed * dt;
+        if (d <= step + p.target.radius * 0.7) {
+          GameState.removeProjectile(p);
+          hitEnemy(p.target, p);
+          continue;
+        }
+        p.x += (dx / d) * step;
+        p.y += (dy / d) * step;
+      }
+    }
+
     function spawnTower() {
       const cells = GameState.emptyCells();
       if (cells.length === 0) {
@@ -484,6 +580,8 @@
       update(dt) {
         updateWave(dt);
         updateEnemies(dt);
+        updateTowersCombat(dt);
+        updateProjectiles(dt);
 
         const towers = GameState.getTowers();
         for (const t of towers) {
@@ -619,6 +717,16 @@
 
     EventBus.on('tower:spawned', (tower) => {
       burst(tower.rx, tower.ry, '#cdd8ea', 8);
+    });
+
+    EventBus.on('enemy:died', (e) => {
+      const color = CONFIG.ENEMY_TYPES[e.type].color;
+      burst(e.x, e.y, color, e.type === 'tank' ? 26 : 14);
+      floaters.push({ x: e.x, y: e.y - 26, text: `+${e.score}`, life: 0.9, color: '#ffe9a8', size: 20 });
+    });
+
+    EventBus.on('projectile:hit', ({ x, y, color }) => {
+      burst(x, y, color, 4); // faísca curta no impacto
     });
 
     EventBus.on('toast', (msg) => {
@@ -926,7 +1034,8 @@
       const color = CONFIG.LEVEL_COLORS[clamp(t.level, 1, CONFIG.MAX_LEVEL) - 1];
       const bob = isDragged ? 0 : Math.sin(elapsed * 2.1 + t.bobPhase) * 2.2;
       const shake = t.shakeT > 0 ? Math.sin(elapsed * 55) * 5 * t.shakeT : 0;
-      const scale = (1 + 0.26 * t.popT * t.popT) * (isDragged ? 1.14 : 1);
+      const recoil = 1 + 0.05 * t.fireT; // pequeno "pop" ao disparar
+      const scale = (1 + 0.26 * t.popT * t.popT) * (isDragged ? 1.14 : 1) * recoil;
       const s = CONFIG.GRID.CELL * 0.8 * scale;
       const x = t.rx + shake;
       const y = t.ry + bob;
@@ -964,6 +1073,16 @@
       rr(x - s / 2 + 6, y - s / 2 + 5, s - 12, s * 0.32, s * 0.2);
       ctx.fill();
 
+      // Clarão na boca da torre ao disparar
+      if (t.fireT > 0.55) {
+        ctx.globalAlpha = (t.fireT - 0.55) * 1.8;
+        ctx.fillStyle = '#fff2c8';
+        ctx.beginPath();
+        ctx.arc(x, y - s / 2 - 4, 7 * t.fireT, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+
       // Número do nível (com sombra para legibilidade)
       const fontSize = Math.round(s * 0.42);
       ctx.font = `800 ${fontSize}px "Segoe UI", system-ui, sans-serif`;
@@ -983,6 +1102,23 @@
         drawTower(t, false);
       }
       if (drag) drawTower(drag.tower, true);
+    }
+
+    function drawProjectiles() {
+      for (const p of GameState.getProjectiles()) {
+        ctx.save();
+        ctx.shadowColor = p.color;
+        ctx.shadowBlur = 10;
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,0.85)'; // núcleo brilhante
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 2.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
     }
 
     function drawEffects() {
@@ -1006,7 +1142,7 @@
 
       for (const f of floaters) {
         ctx.globalAlpha = clamp(f.life * 1.6, 0, 1);
-        ctx.font = '800 26px "Segoe UI", system-ui, sans-serif';
+        ctx.font = `800 ${f.size || 26}px "Segoe UI", system-ui, sans-serif`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillStyle = 'rgba(0,0,0,0.35)';
@@ -1140,6 +1276,7 @@
       drawWaveStatus();
       drawGrid();
       drawTowers();
+      drawProjectiles();
       drawEffects();
       drawHUD();
       drawButton();
